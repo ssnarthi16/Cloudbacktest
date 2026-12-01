@@ -1840,8 +1840,13 @@ def folder_summary(fol, files, evs, errs):
         rows.append({**base, 'Trades': m['trades'], 'Win %': None if m['win_rate'] is None else round(m['win_rate'], 1),
                      'Realized': round(m['realized'], 2), 'Open at end': round(m['open_pnl'], 2), 'Total P&L': round(m['total'], 2),
                      'Return %': None if m['ret_pct'] is None else round(m['ret_pct'], 2), 'Max DD': round(m['max_dd'], 2), 'Note': '',
-                     **({'Brokerage': round(m['brokerage'], 2)} if brokerage_cfg()['on'] else {})})
-    return pd.DataFrame(rows)
+                     **({'Brokerage': round(m['brokerage'], 2), 'Gross P&L': round(m['total'] + m['brokerage'], 2)} if brokerage_cfg()['on'] else {})})
+    df = pd.DataFrame(rows)
+    if 'Brokerage' in df.columns:                                   # brokerage ON: put the two columns right after Total P&L
+        cols = [c for c in df.columns if c not in ('Brokerage', 'Gross P&L')]
+        i_ = cols.index('Total P&L') + 1
+        df = df[cols[:i_] + ['Brokerage', 'Gross P&L'] + cols[i_:]]
+    return df
 
 
 def all_trades(fol, files, evs):
@@ -1936,6 +1941,10 @@ def page_file(fol, fname):
                        'Capital used = capital when this cycle of lots started (start capital + profits of the cycles already exited), Size x = how much bigger the lots are, '
                        'Invested (compound) = money invested in this cycle after that signal.  Qty bought = units bought by that lot (amount / price), Qty held = total units of the cycle after it '
                        '(on the EXIT row: the units sold).')
+            if 'Brokerage (normal)' in sg.columns:
+                st.caption(f"Brokerage is ON - signals carry their own brokerage: a BUY row = buy leg of that lot, an EXIT row = sell leg of the whole trade. "
+                           f"Total in these signals: {sg['Brokerage (normal)'].sum():,.2f} (normal) / {sg['Brokerage (compound)'].sum():,.2f} (compound) - the same numbers as in the Results above. "
+                           f"P&L (normal) / P&L (compound) on an EXIT row are after brokerage.")
             csv_button('Download signals CSV', sg, f'signals_{key}')
     with tabs[2]:
         if closed.empty:
@@ -1953,7 +1962,9 @@ def page_file(fol, fname):
             show_df(pd.DataFrame([{'symbol': s['symbol'], 'lots': int(last['Lots']), 'avg_entry': round(float(last['AvgPrice']), 2),
                                    'units': round(units, 4), 'invested': round(units * float(last['AvgPrice']), 2),
                                    'last_close': round(float(last['Close']), 2), 'unrealised_%': last['Unrealised %'],
-                                   'unrealised_pnl': round(ev['open_pnl'], 2)}]), width='stretch', hide_index=True)
+                                   'unrealised_pnl': round(ev['open_pnl'], 2),
+                                   **({'brokerage_paid': round(float(trades.loc[trades['Exit Reason'].astype(str).str.startswith('Open at end'), 'Brokerage'].sum()), 2)}
+                                      if 'Brokerage' in trades.columns else {})}]), width='stretch', hide_index=True)
             st.caption('Marked to the last close of the date range.')
     with tabs[4]:
         bl = tr.sort_values('Date', ascending=False).head(500)
@@ -2284,16 +2295,18 @@ def page_view():
                 unreal = sum(x['unreal'] for x in stats.values())
                 cap = sum(float(s.get('capital') or 0) for f, s in files if (fol, f) in evs)
                 trades_n = sum(x['closed_n'] for x in stats.values())
-                m = st.columns(4)
+                brk_on = brokerage_cfg()['on']
+                brk_ = sum(float(e_.get('brokerage', 0.0)) for e_ in evs.values()) if brk_on else 0.0
+                m = st.columns(5 if brk_on else 4)
                 m[0].metric('Closed trades', trades_n)
                 m[1].metric('Realized P&L', f'{real:,.2f}')
                 m[2].metric('Open at end date', f'{unreal:,.2f}')
                 m[3].metric('Total P&L', f'{real + unreal:,.2f}', f'{(real + unreal) / cap * 100:+.2f}% of capital' if cap else None)
-                if brokerage_cfg()['on']:
-                    brk_ = sum(float(e_.get('brokerage', 0.0)) for e_ in evs.values())
-                    mb = st.columns(4)
-                    mb[0].metric('Brokerage paid', f'{brk_:,.2f}')
-                    mb[1].metric('Gross P&L (before brokerage)', f'{real + unreal + brk_:,.2f}')
+                if brk_on:
+                    m[4].metric('Brokerage paid', f'{brk_:,.2f}')
+                    st.caption(f'Brokerage is ON - Realized / Open / Total P&L are AFTER brokerage.  Gross P&L (before brokerage) = {real + unreal + brk_:,.2f}')
+                else:
+                    st.caption('Brokerage is OFF - all numbers are gross. Switch it on in the Brokerage box below the results.')
                 summ = folder_summary(fol, files, evs, errs)
                 d1, d2 = st.columns(2)
                 with d1:
@@ -2464,15 +2477,23 @@ def signals_table(s, tr, trades, cap):
     tr = tr.copy()
     tr['QtyBought'] = (pd.to_numeric(tr['Qty']) - pd.to_numeric(tr['Qty']).shift(1).fillna(0.0)).where(
         tr['Bought'].astype(bool) & ~tr['Signal'].isin(['EXIT', 'BUY+EXIT']))      # units bought by THIS lot (amount / price, or the fixed qty)
-    sg = tr[tr['Signal'] != 'HOLD'][['Date', 'Signal', 'Close', 'Lots', 'AvgPrice', 'Qty', 'Unrealised %', 'QtyBought']].copy().reset_index(drop=True)
+    tr['PrevQty'] = pd.to_numeric(tr['Qty']).shift(1).fillna(0.0)
+    sg = tr[tr['Signal'] != 'HOLD'][['Date', 'Signal', 'Close', 'Lots', 'AvgPrice', 'Qty', 'Unrealised %', 'QtyBought', 'PrevQty']].copy().reset_index(drop=True)
     if sg.empty:
         return sg
+    cb = brokerage_cfg()
+    brk_on = bool(cb['on'] and trades is not None and len(trades) and 'Brokerage' in trades.columns)      # brokerage ON -> add brokerage to every signal
+    brk_pct = cb['mode'] == BRK_MODES[0]
     tgt = target_pct(s)
     method, max_lots = int(s.get('method', 1)), int(s['lots'])
     ct = _compound_trades(trades, cap) if (cap and trades is not None and len(trades)) else pd.DataFrame()
     last_date = tr['Date'].iloc[-1]
-    cols = {k: [] for k in ('Profit %', 'Target hit?', 'Invested (normal)', 'Qty bought (normal)', 'Qty held (normal)', 'Size x', 'Capital used',
-                            'Invested (compound)', 'Qty bought (compound)', 'Qty held (compound)', 'P&L (compound)')}
+    names = ['Profit %', 'Target hit?', 'Invested (normal)', 'Qty bought (normal)', 'Qty held (normal)']
+    names += ['Brokerage (normal)', 'P&L (normal)'] if brk_on else []
+    names += ['Size x', 'Capital used', 'Invested (compound)', 'Qty bought (compound)', 'Qty held (compound)']
+    names += ['Brokerage (compound)'] if brk_on else []
+    names += ['P&L (compound)']
+    cols = {k: [] for k in names}
     for r in sg.itertuples(index=False):
         is_exit = r.Signal in ('EXIT', 'BUY+EXIT')
         t = None
@@ -2496,6 +2517,25 @@ def signals_table(s, tr, trades, cap):
             ok = (not pd.isna(profit)) and profit >= tgt and (method != 2 or lots >= max_lots)
             hit = 'Yes' if ok else 'No'
         f = float(t['factor']) if t is not None else 1.0
+        if brk_on:
+            # brokerage of THIS signal: a BUY row pays the buy leg of its lot, an EXIT row pays the sell leg of the whole trade,
+            # BUY+EXIT (lot bought and sold on the same bar) pays both.  Together they add up to the trade's brokerage.
+            buy_val = sell_val = 0.0
+            n_buy = n_sell = 0
+            tt = None
+            if is_exit:
+                mm = trades[trades['Exit Date'] == r.Date]
+                tt = mm.iloc[0] if len(mm) else None
+                if tt is not None:
+                    n_sell, sell_val = 1, float(tt['Units']) * float(tt['Exit Price'])
+                    if r.Signal == 'BUY+EXIT':
+                        n_buy, buy_val = 1, max(float(tt['Units']) - float(r.PrevQty), 0.0) * float(r.Close)
+            elif not pd.isna(q_new):
+                n_buy, buy_val = 1, float(q_new) * float(r.Close)
+            b_n = (buy_val * cb['buy'] + sell_val * cb['sell']) / 100.0 if brk_pct else n_buy * cb['buy'] + n_sell * cb['sell']
+            cols['Brokerage (normal)'].append(round(b_n, 2) if (n_buy or n_sell) else None)
+            cols['Brokerage (compound)'].append(round(b_n * f if brk_pct else b_n, 2) if (n_buy or n_sell) else None)
+            cols['P&L (normal)'].append(round(float(tt['PnL (pts x qty)']), 2) if tt is not None else None)
         cols['Profit %'].append(profit)
         cols['Target hit?'].append(hit)
         cols['Invested (normal)'].append(round(inv, 2) if not pd.isna(inv) else None)
@@ -2508,7 +2548,7 @@ def signals_table(s, tr, trades, cap):
         cols['Invested (compound)'].append(round(inv * f, 2) if not pd.isna(inv) else None)
         cols['P&L (compound)'].append(round(float(t['comp']), 2) if (is_exit and t is not None) else None)
     sg['Unrealised %'] = cols.pop('Profit %')
-    sg = sg.drop(columns=['Qty', 'QtyBought'])
+    sg = sg.drop(columns=['Qty', 'QtyBought', 'PrevQty'])
     for k, v in cols.items():
         sg[k] = v
     sg = sg.rename(columns={'Unrealised %': 'Profit %'})
@@ -2523,10 +2563,10 @@ def closed_with_compound(closed, trades, cap):
     ct = _compound_trades(trades, cap)
     ct = ct[~ct['open']].sort_values('X')
     ct['Capital after'] = cap + ct['comp'].cumsum()
-    add = ct[['Trade ID', 'cap_start', 'factor', 'comp', 'Capital after']].rename(
-        columns={'cap_start': 'Capital at start', 'factor': 'Size x', 'comp': 'P&L (compound)'})
+    add = ct[['Trade ID', 'cap_start', 'factor', 'comp', 'Capital after'] + (['brk_comp'] if 'brk_comp' in ct.columns else [])].rename(
+        columns={'cap_start': 'Capital at start', 'factor': 'Size x', 'comp': 'P&L (compound)', 'brk_comp': 'Brokerage (compound)'})
     out = closed.merge(add, on='Trade ID', how='left')
-    for c in ('Capital at start', 'P&L (compound)', 'Capital after'):
+    for c in ('Capital at start', 'P&L (compound)', 'Capital after') + (('Brokerage (compound)',) if 'Brokerage (compound)' in out.columns else ()):
         out[c] = out[c].round(2)
     out['Size x'] = out['Size x'].round(4)
     return out
