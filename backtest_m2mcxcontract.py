@@ -1851,7 +1851,8 @@ def page_file(fol, fname):
             show_df(sg.sort_values('Date', ascending=False), width='stretch', hide_index=True)
             st.caption('Target hit? = the profit on the average price reached the Target % (Method 2: only once all lots are filled). Next to it, the compounding: '
                        'Capital used = capital when this cycle of lots started (start capital + profits of the cycles already exited), Size x = how much bigger the lots are, '
-                       'Invested (compound) = money invested in this cycle after that signal.')
+                       'Invested (compound) = money invested in this cycle after that signal.  Qty bought = units bought by that lot (amount / price), Qty held = total units of the cycle after it '
+                       '(on the EXIT row: the units sold).')
             csv_button('Download signals CSV', sg, f'signals_{key}')
     with tabs[2]:
         if closed.empty:
@@ -2017,7 +2018,7 @@ def group_entry_view(fol, members, stats, evs, lim):
                     info['entries'] += 1
                     info['first'] = info['first'] or tm
                     events.append((tm, 0, s['symbol'], 'ENTRY - slot taken' + (' (fresh cross - priority)' if tm in fresh_at else ''), int(r['Lots']),
-                                   {'inv': (float(r['Qty']) * float(r['AvgPrice'])) if not pd.isna(r['AvgPrice']) else None}))
+                                   {'inv': (float(r['Qty']) * float(r['AvgPrice'])) if not pd.isna(r['AvgPrice']) else None, 'qty': float(r['Qty'])}))
                 elif sig in ('EXIT', 'BUY+EXIT') and not flat:
                     flat = True
                     info['last_exit'] = tm
@@ -2074,7 +2075,7 @@ def group_entry_view(fol, members, stats, evs, lim):
                 row_ = {'Bar time': str(tm)[:16], 'Stock': sym, 'What': what, 'Lots after': lots,
                         'Slots used': f'{len(inn)} / {lim}', 'Holding now': ', '.join(inn) or '-', 'Note': note,
                         'Target hit?': '-', 'Profit %': '-',
-                        'Capital used': None, 'Invested (compound)': None, 'P&L (compound)': None}
+                        'Qty (normal)': None, 'Capital used': None, 'Qty (compound)': None, 'Invested (compound)': None, 'P&L (compound)': None}
                 if order == 0:                                      # entry: capital the new cycle is sized with + money put in by the first lot
                     t_ = ent_map.get((sym, pd.Timestamp(tm)))
                     f_ = float(t_['factor']) if t_ is not None else 1.0
@@ -2082,6 +2083,9 @@ def group_entry_view(fol, members, stats, evs, lim):
                     row_['Capital used'] = round(float(t_['cap_start']), 2) if t_ is not None else gcap
                     inv_ = (extra or {}).get('inv')
                     row_['Invested (compound)'] = round(inv_ * f_, 2) if inv_ is not None else None
+                    q_ = (extra or {}).get('qty')                       # units bought by the first lot
+                    row_['Qty (normal)'] = None if q_ is None else round(q_, 2)
+                    row_['Qty (compound)'] = None if q_ is None else round(q_ * f_, 2)
                 else:                                               # exit: was the target % reached, and what the compounded cycle made
                     t_ = ex_map.get((sym, pd.Timestamp(tm)))
                     if t_ is not None:
@@ -2095,9 +2099,13 @@ def group_entry_view(fol, members, stats, evs, lim):
                         inv_c = t_.get('inv_comp')
                         row_['Invested (compound)'] = None if inv_c is None else round(float(inv_c), 2)
                         row_['P&L (compound)'] = round(float(t_['comp']), 2)
+                        u_ = t_.get('Units')                            # exit: all the units sold
+                        row_['Qty (normal)'] = None if u_ is None else round(float(u_), 2)
+                        row_['Qty (compound)'] = None if u_ is None else round(float(u_) * float(t_['factor']), 2)
                 log.append(row_)
             st.caption('Entry / exit order (latest first) - who holds the slots after every entry / exit.  Target hit? = the profit reached the Target % when it exited.  '
-                       'Capital used / Invested (compound) = the capital that cycle was sized with and the money invested in it (profits of exited cycles are added to the capital).')
+                       'Capital used / Invested (compound) = the capital that cycle was sized with and the money invested in it (profits of exited cycles are added to the capital).  '
+                       'Qty = units bought by the first lot on an ENTRY row, all the units sold on an EXIT row.')
             show_df(pd.DataFrame(log[::-1]), width='stretch', hide_index=True)
         flat_rows = []                                              # every stock that is NOT holding: why is it not entering?
         for f, s in waiting + exited:
@@ -2354,14 +2362,18 @@ def target_pct(s):
 
 def signals_table(s, tr, trades, cap):
     """Signals list + 'Target hit?' + the compounding columns (capital used and money invested at that signal)."""
-    sg = tr[tr['Signal'] != 'HOLD'][['Date', 'Signal', 'Close', 'Lots', 'AvgPrice', 'Qty', 'Unrealised %']].copy().reset_index(drop=True)
+    tr = tr.copy()
+    tr['QtyBought'] = (pd.to_numeric(tr['Qty']) - pd.to_numeric(tr['Qty']).shift(1).fillna(0.0)).where(
+        tr['Bought'].astype(bool) & ~tr['Signal'].isin(['EXIT', 'BUY+EXIT']))      # units bought by THIS lot (amount / price, or the fixed qty)
+    sg = tr[tr['Signal'] != 'HOLD'][['Date', 'Signal', 'Close', 'Lots', 'AvgPrice', 'Qty', 'Unrealised %', 'QtyBought']].copy().reset_index(drop=True)
     if sg.empty:
         return sg
     tgt = target_pct(s)
     method, max_lots = int(s.get('method', 1)), int(s['lots'])
     ct = _compound_trades(trades, cap) if (cap and trades is not None and len(trades)) else pd.DataFrame()
     last_date = tr['Date'].iloc[-1]
-    cols = {k: [] for k in ('Profit %', 'Target hit?', 'Invested (normal)', 'Size x', 'Capital used', 'Invested (compound)', 'P&L (compound)')}
+    cols = {k: [] for k in ('Profit %', 'Target hit?', 'Invested (normal)', 'Qty bought (normal)', 'Qty held (normal)', 'Size x', 'Capital used',
+                            'Invested (compound)', 'Qty bought (compound)', 'Qty held (compound)', 'P&L (compound)')}
     for r in sg.itertuples(index=False):
         is_exit = r.Signal in ('EXIT', 'BUY+EXIT')
         t = None
@@ -2373,9 +2385,12 @@ def signals_table(s, tr, trades, cap):
         if is_exit and t is not None:
             profit, lots = float(t.get('Profit % (on avg entry)', np.nan)), int(t.get('Lots Filled', r.Lots))
             inv = float(t['Invested']) if 'Invested' in t.index else np.nan
+            q_held = float(t['Units']) if 'Units' in t.index else np.nan             # exit row: all the units sold
+            q_new = np.nan
         else:
             profit, lots = r[6], int(r.Lots)
             inv = float(r.Qty) * float(r.AvgPrice) if not pd.isna(r.AvgPrice) else np.nan
+            q_held, q_new = float(r.Qty), (np.nan if pd.isna(r.QtyBought) else float(r.QtyBought))
         if not tgt:
             hit = '-'
         else:
@@ -2385,12 +2400,16 @@ def signals_table(s, tr, trades, cap):
         cols['Profit %'].append(profit)
         cols['Target hit?'].append(hit)
         cols['Invested (normal)'].append(round(inv, 2) if not pd.isna(inv) else None)
+        cols['Qty bought (normal)'].append(None if pd.isna(q_new) else round(q_new, 2))
+        cols['Qty held (normal)'].append(None if pd.isna(q_held) else round(q_held, 2))
+        cols['Qty bought (compound)'].append(None if pd.isna(q_new) else round(q_new * f, 2))
+        cols['Qty held (compound)'].append(None if pd.isna(q_held) else round(q_held * f, 2))
         cols['Size x'].append(round(f, 4))
         cols['Capital used'].append(round(float(t['cap_start']), 2) if t is not None else cap)
         cols['Invested (compound)'].append(round(inv * f, 2) if not pd.isna(inv) else None)
         cols['P&L (compound)'].append(round(float(t['comp']), 2) if (is_exit and t is not None) else None)
     sg['Unrealised %'] = cols.pop('Profit %')
-    sg = sg.drop(columns=['Qty'])
+    sg = sg.drop(columns=['Qty', 'QtyBought'])
     for k, v in cols.items():
         sg[k] = v
     sg = sg.rename(columns={'Unrealised %': 'Profit %'})
