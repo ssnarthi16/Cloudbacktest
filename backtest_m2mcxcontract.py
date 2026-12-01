@@ -1713,6 +1713,80 @@ def run_backtest(fol, files, label='Running backtest'):
 
 
 # =============================================================== results / metrics
+# =============================================================== BROKERAGE (optional - OFF by default)
+BRK_MODES = ['% of trade value', '\u20b9 flat per order']
+
+
+def brokerage_cfg():
+    """the brokerage switch + rates kept in the session (survives page changes)."""
+    c = st.session_state.get('_brk') or {}
+    return {'on': bool(c.get('on', False)), 'mode': c.get('mode', BRK_MODES[0]),
+            'buy': float(c.get('buy', 0.5)), 'sell': float(c.get('sell', 0.5))}
+
+
+def _brk_changed(k):
+    """callback: runs BEFORE the page re-runs, so every number below already uses the new brokerage."""
+    ss = st.session_state
+    ss['_brk'] = {'on': bool(ss[f'brk_on_{k}']), 'mode': ss[f'brk_mode_{k}'],
+                  'buy': float(ss[f'brk_buy_{k}']), 'sell': float(ss[f'brk_sell_{k}'])}
+
+
+def brokerage_panel(key='main'):
+    """Brokerage box (placed just above 'Compare with an index').  Off = every number stays gross; On = brokerage is deducted from every
+    trade and all P&L / return / win-rate / drawdown / index-comparison numbers are recalculated.  One setting for the whole app."""
+    c = brokerage_cfg()
+    ss = st.session_state
+    ss[f'brk_on_{key}'], ss[f'brk_mode_{key}'] = c['on'], c['mode']
+    ss[f'brk_buy_{key}'], ss[f'brk_sell_{key}'] = c['buy'], c['sell']
+    with st.container(border=True):
+        section_title('Brokerage', 'off by default - switch it on to deduct brokerage, every number above updates')
+        a, b, d, e = st.columns([1.3, 2.6, 1.6, 1.6])
+        with a:
+            lbl('&nbsp;')
+            st.toggle('Apply brokerage', key=f'brk_on_{key}', on_change=_brk_changed, args=(key,),
+                      help='ON: brokerage is charged on every buy lot and on the exit, and all results are net of it.')
+        b.selectbox('Charged as', BRK_MODES, key=f'brk_mode_{key}', on_change=_brk_changed, args=(key,),
+                    help='% of trade value: rate x (buy value) and rate x (sell value).  Flat per order: a fixed rupee amount for every buy lot and for the exit.')
+        pct = ss[f'brk_mode_{key}'] == BRK_MODES[0]
+        d.number_input('Buy leg (%)' if pct else 'Buy order (\u20b9)', min_value=0.0, step=0.05 if pct else 1.0, format='%.2f',
+                       key=f'brk_buy_{key}', on_change=_brk_changed, args=(key,))
+        e.number_input('Sell leg (%)' if pct else 'Sell order (\u20b9)', min_value=0.0, step=0.05 if pct else 1.0, format='%.2f',
+                       key=f'brk_sell_{key}', on_change=_brk_changed, args=(key,))
+
+
+def _brokerage_amounts(t, c):
+    """brokerage of every trade row: buy leg on the money invested (every lot = one buy order) + sell leg on the exit value.
+    A trade still open at the end has no sell yet -> only its buy leg is charged."""
+    units = pd.to_numeric(t['Units'], errors='coerce').fillna(0.0)
+    inv = pd.to_numeric(t['Invested'], errors='coerce').fillna(0.0)
+    sell_val = units * pd.to_numeric(t['Exit Price'], errors='coerce').fillna(0.0)
+    is_open = t['Exit Reason'].astype(str).str.startswith('Open at end')
+    if c['mode'] == BRK_MODES[0]:
+        buy, sell = inv * c['buy'] / 100.0, sell_val * c['sell'] / 100.0
+    else:
+        buy = pd.to_numeric(t['Lots Filled'], errors='coerce').fillna(0.0) * c['buy']
+        sell = pd.Series(float(c['sell']), index=t.index)
+    return (buy + sell.where(~is_open, 0.0)).round(2)
+
+
+def apply_brokerage(ev):
+    """copy of one finished run with the brokerage taken out of every trade (original result is not touched)."""
+    c = brokerage_cfg()
+    if not c['on'] or ev is None or 'flat' not in ev or ev.get('trades') is None or ev['trades'].empty:
+        return ev
+    t = ev['trades'].copy()
+    t['Gross PnL'] = t['PnL (pts x qty)']
+    t['Brokerage'] = _brokerage_amounts(t, c)
+    t['PnL (pts x qty)'] = (t['Gross PnL'] - t['Brokerage']).round(2)
+    is_open = t['Exit Reason'].astype(str).str.startswith('Open at end')
+    out = dict(ev)
+    out['trades'] = t
+    out['closed_pnl'] = float(t.loc[~is_open, 'PnL (pts x qty)'].sum())
+    out['open_pnl'] = 0.0 if ev['flat'] or not is_open.any() else float(t.loc[is_open, 'PnL (pts x qty)'].sum())
+    out['brokerage'] = float(t['Brokerage'].sum())
+    return out
+
+
 def closed_of(trades):
     if trades is None or trades.empty:
         return pd.DataFrame()
@@ -1734,7 +1808,8 @@ def bt_metrics(s, ev):
             'max_dd': float((np.maximum.accumulate(eq) - eq).max()),
             'avg_hold': float(closed['Holding Days'].mean()) if len(closed) else None,
             'best': float(pnl.max()) if len(pnl) else None, 'worst': float(pnl.min()) if len(pnl) else None,
-            'open_lots': 0 if ev['last'] is None or ev['flat'] else int(ev['last']['Lots']), 'bars': ev['diag']['bars']}
+            'open_lots': 0 if ev['last'] is None or ev['flat'] else int(ev['last']['Lots']), 'bars': ev['diag']['bars'],
+            'brokerage': float(ev.get('brokerage', 0.0))}
 
 
 def fmt(x, nd=2, suffix=''):
@@ -1764,7 +1839,8 @@ def folder_summary(fol, files, evs, errs):
         m = bt_metrics(s, ev)
         rows.append({**base, 'Trades': m['trades'], 'Win %': None if m['win_rate'] is None else round(m['win_rate'], 1),
                      'Realized': round(m['realized'], 2), 'Open at end': round(m['open_pnl'], 2), 'Total P&L': round(m['total'], 2),
-                     'Return %': None if m['ret_pct'] is None else round(m['ret_pct'], 2), 'Max DD': round(m['max_dd'], 2), 'Note': ''})
+                     'Return %': None if m['ret_pct'] is None else round(m['ret_pct'], 2), 'Max DD': round(m['max_dd'], 2), 'Note': '',
+                     **({'Brokerage': round(m['brokerage'], 2)} if brokerage_cfg()['on'] else {})})
     return pd.DataFrame(rows)
 
 
@@ -1808,7 +1884,8 @@ def page_file(fol, fname):
     if 'ev' not in r:
         st.error(f"Backtest failed: {r.get('err', 'unknown error')}")
         return
-    ev, tr, trades = r['ev'], r['ev']['tr'], r['ev']['trades']
+    ev = apply_brokerage(r['ev'])                                      # brokerage ON -> every trade is net of brokerage
+    tr, trades = ev['tr'], ev['trades']
     m = bt_metrics(s, ev)
     st.caption(f"Backtest ran {r['ran']:%d %b %Y %H:%M:%S} IST  |  {m['bars']} closed {s['tf']} candles used (cloud warm-up included)")
     c = st.columns(5)
@@ -1823,11 +1900,17 @@ def page_file(fol, fname):
     c[2].metric('Avg holding (days)', fmt(m['avg_hold'], 1))
     c[3].metric('Best trade', fmt(m['best']))
     c[4].metric('Worst trade', fmt(m['worst']))
+    if brokerage_cfg()['on']:
+        c = st.columns(5)
+        c[0].metric('Brokerage paid', fmt(m['brokerage']))
+        c[1].metric('Gross P&L (before brokerage)', fmt(m['total'] + m['brokerage']))
+        c[2].metric('Net P&L (after brokerage)', fmt(m['total']))
     if tr.empty:
         st.warning('No candle in this date range could be tested (cloud needs ~78 candles of history before the From date, '
                    'or Angel returned no data for this range).')
         return
     result_type_section(fol, [(fname, s)], {(fol, fname): ev}, key=f'pf_{fol}_{fname}', one_capital=True)
+    brokerage_panel('file')
     index_compare(fol, [(fname, s)], {(fol, fname): ev}, key=f'pf_{fol}_{fname}', one_capital=True, label=s['symbol'])
     closed = closed_of(trades)
     key = f'{fol}_{fname}'.replace(' ', '_')
@@ -2169,7 +2252,7 @@ def page_view():
     for fol in shown:
         files = data[fol]
         hydrate_results(store, fol, [f for f, _ in files])
-        evs = {(fol, f): store[(fol, f)]['ev'] for f, _ in files if 'ev' in store.get((fol, f), {})}
+        evs = {(fol, f): apply_brokerage(store[(fol, f)]['ev']) for f, _ in files if 'ev' in store.get((fol, f), {})}
         errs = {(fol, f): store[(fol, f)]['err'] for f, _ in files if 'err' in store.get((fol, f), {})}
         with st.expander(f'📁 {fol} · {len(files)} backtest file(s) · {len(evs)} run'):
             if not files:
@@ -2206,6 +2289,11 @@ def page_view():
                 m[1].metric('Realized P&L', f'{real:,.2f}')
                 m[2].metric('Open at end date', f'{unreal:,.2f}')
                 m[3].metric('Total P&L', f'{real + unreal:,.2f}', f'{(real + unreal) / cap * 100:+.2f}% of capital' if cap else None)
+                if brokerage_cfg()['on']:
+                    brk_ = sum(float(e_.get('brokerage', 0.0)) for e_ in evs.values())
+                    mb = st.columns(4)
+                    mb[0].metric('Brokerage paid', f'{brk_:,.2f}')
+                    mb[1].metric('Gross P&L (before brokerage)', f'{real + unreal + brk_:,.2f}')
                 summ = folder_summary(fol, files, evs, errs)
                 d1, d2 = st.columns(2)
                 with d1:
@@ -2217,6 +2305,7 @@ def page_view():
                 st.caption('Summary of every file (sorted by Total P&L)')
                 show_df(summ.sort_values('Total P&L', ascending=False, na_position='last'), width='stretch', hide_index=True)
                 result_type_section(fol, files, evs, key=f'fol_{fol}')
+                brokerage_panel(f'fol_{fol}')
                 index_compare(fol, files, evs, in_expander=True)
             else:
                 st.caption('Press **Run backtest** - historical candles of each file\'s From → To range are downloaded from Angel One and tested. '
@@ -2277,7 +2366,7 @@ def _compound_trades(at, cap):
     sized with that bigger (or smaller) capital:  size x = (starting capital + realized P&L of the cycles already closed) / starting capital.
     Every lot of a cycle is scaled by the same x (fractional units, e.g. 1 -> 1.05 -> 1.10), so the cycle's P&L = normal P&L x size x.
     Trades are taken in entry order (a group of stocks shares ONE capital)."""
-    keep = ['Symbol', 'Trade ID', 'Entry Date (1st lot)', 'Exit Date', 'PnL (pts x qty)', 'Exit Reason', 'Invested', 'Units', 'Lots Filled', 'Profit % (on avg entry)']
+    keep = ['Symbol', 'Trade ID', 'Entry Date (1st lot)', 'Exit Date', 'PnL (pts x qty)', 'Exit Reason', 'Invested', 'Units', 'Lots Filled', 'Profit % (on avg entry)', 'Brokerage']
     d = at[[c for c in keep if c in at.columns]].copy()
     d['E'] = pd.to_datetime(d['Entry Date (1st lot)'])
     d['X'] = pd.to_datetime(d['Exit Date'])
@@ -2286,12 +2375,16 @@ def _compound_trades(at, cap):
     e = d['E'].to_numpy()
     x = d['X'].where(~d['open']).to_numpy()                       # a trade still open at the end never frees money inside the period
     pnl = d['PnL (pts x qty)'].to_numpy(dtype=float)
+    brk = d['Brokerage'].to_numpy(dtype=float) if 'Brokerage' in d.columns else np.zeros(len(d))
+    brk_scales = brokerage_cfg()['mode'] == BRK_MODES[0]       # % brokerage grows with the size; a flat rupee amount per order does not
     comp, fac = np.zeros(len(d)), np.ones(len(d))
     for i in range(len(d)):
         done = x[:i] <= e[i]                                      # cycles already closed before this one starts
         fac[i] = max(cap + comp[:i][done].sum(), 0.0) / cap
-        comp[i] = pnl[i] * fac[i]
+        comp[i] = (pnl[i] + brk[i]) * fac[i] - brk[i] * (fac[i] if brk_scales else 1.0)      # gross x size  -  brokerage
     d['comp'] = comp
+    if 'Brokerage' in d.columns:
+        d['brk_comp'] = brk * (fac if brk_scales else 1.0)
     d['factor'] = fac
     d['cap_start'] = fac * cap
     if 'Invested' in d.columns:
@@ -2328,6 +2421,10 @@ def result_rows(at, cap):
                     'Trades': len(cl), 'Win rate': 'n/a' if not len(pnl) else f'{(pnl > 0).mean() * 100:.1f}%',
                     'Profit factor': 'n/a' if not len(pnl) else ('inf' if gl == 0 and gp > 0 else (f'{gp / gl:.2f}' if gl > 0 else 'n/a')),
                     'Max drawdown': f'{-dd:.2f}%', 'Avg position': _fmt_num(avgpos)})
+        if 'Brokerage' in ct.columns:                              # brokerage ON -> show what it cost
+            bt_ = float(ct['brk_comp' if comp else 'Brokerage'].sum())
+            out[-1] = {k_: v_ for k, v in out[-1].items() for k_, v_ in (
+                [(k, v), ('Gross P&L', _fmt_num(net + bt_)), ('Brokerage', _fmt_num(bt_))] if k == 'Net P&L' else [(k, v)])}
     return out
 
 
@@ -2346,6 +2443,8 @@ def result_type_section(fol, files, evs, key, one_capital=False):
                    'would not be comparable). The charts and tables below show the **Normal** result.')
         st.caption('Position = Qty: Normal uses the whole qty / amount you entered; Compound scales it with the capital (qty x current capital / starting capital) '
                    'and uses a fractional qty, e.g. 1 → 1.05 → 1.10.')
+        if brokerage_cfg()['on']:
+            st.caption('Brokerage is ON: Net P&L is after brokerage (Gross P&L - Brokerage). A trade still open at the end pays only its buy leg - the sell leg is charged when it exits.')
         st.caption('NORMAL: every position is sized from the starting capital (profits are not re-invested).  COMPOUND: when all the lots of a cycle exit, the profit '
                    'is added to the capital and the next cycle starts with bigger lots.')
     return kind
