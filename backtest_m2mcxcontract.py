@@ -1533,8 +1533,11 @@ def page_builder():
 
         with st.container(border=True):                       # ---- EXIT CONDITION
             section_title('Exit condition', 'profit target % on average entry, or Span exit')
-            only3 = False                                          # Method 3 uses the Profit target % too, so the exit selector is always shown
+            only3 = bool(methods) and set(methods) == {3}          # ONLY Method 3 chosen -> its own fixed exit, no target / span selector
             targets = []
+            if only3:
+                st.info('Method 3 only: the exit is fixed - Close below the cloud while the position is in profit (profit > 0). '
+                        'No profit target % / span exit is needed (one file per symbol / lots / size).')
             if not only3:
                 c = st.columns(3)
                 with c[0]:
