@@ -82,8 +82,8 @@ SPAN_OPTIONS = {**SPAN_ONLY, **SPAN_ABOVE, **CLOUD_EXIT}                      # 
 EXIT_OPTIONS = TARGET_OPTIONS + list(SPAN_OPTIONS)               # profit target % + span exits + cloud exits
 ENTRY_OPTIONS = {'Above cloud': 'above', 'Inside cloud': 'inside', 'Below cloud': 'below'}
 METHOD_OPTIONS = {'Method 1 - exit at any lot count': 1, 'Method 2 - exit only after Max lots filled': 2,
-                  'Method 3 - exit below cloud, only in profit': 3}
-M3_EXIT = 'Below cloud (in profit)'                              # the fixed exit of Method 3 files (no profit target / span)
+                  'Method 3 - exit below cloud, only when profit ≥ target %': 3}
+M3_EXIT = 'Below cloud (in profit)'                              # Method 3 file made when NO profit target % is chosen (exit below the cloud with any profit > 0)
 AMOUNT_OPTIONS = [1000, 5000, 10000, 25000, 50000, 100000, 200000, 500000]
 QTY_OPTIONS = [1, 2, 5, 10, 25, 50, 75, 100, 150, 200, 500, 1000]
 # 'Buy on' = the INVESTMENT timeframe: how often a (new) lot may be bought while the price is in the entry zone.
@@ -219,8 +219,10 @@ def m2_gen(df, profit_target_pct, max_lots, start_date=None, lot_qty=1.0, trace=
             return (y, w)
         return None
 
+    m3_target = float(profit_target_pct) if isinstance(profit_target_pct, (int, float)) and not isinstance(profit_target_pct, bool) else 0.0
     if method == 3:
-        exit_reason = 'Closed below the cloud while in profit (Method 3)'
+        exit_reason = (f'Closed below the cloud with profit >= {m3_target:g}% (Method 3)' if m3_target > 0
+                       else 'Closed below the cloud while in profit (Method 3)')
     elif combo:
         _parts = [f'{p}%' for p in combo['pcts']] + [f'Close {span_phrase(c)}' for c in combo['spans']]
         exit_reason = f"Combined exit {combo_logic.upper()}: " + f" {combo_logic.upper()} ".join(_parts) + f" (Method {method})"
@@ -290,8 +292,8 @@ def m2_gen(df, profit_target_pct, max_lots, start_date=None, lot_qty=1.0, trace=
         if m2_seg_start is None and m2_lots > 0:
             m2_seg_start = date
         if m2_lots > 0 and m2_avg:
-            if method == 3:                                  # Method 3: Close BELOW the cloud AND position in profit -> exit (any lot count)
-                hit = bool(price < row['CloudBottom'] and price > m2_avg)
+            if method == 3:                                  # Method 3: Close BELOW the cloud AND profit >= Target % (no target -> any profit > 0) -> exit (any lot count)
+                hit = bool(price < row['CloudBottom'] and price > m2_avg and (price - m2_avg) / m2_avg * 100.0 >= m3_target)
             elif combo:
                 conds = [(price - m2_avg) / m2_avg >= pc / 100.0 and (method != 2 or m2_lots >= max_lots) for pc in combo['pcts']]
                 conds += [SPAN_RULES[c](price, row['SenkouA'], row['SenkouB']) for c in combo['spans']]
@@ -309,6 +311,7 @@ def m2_gen(df, profit_target_pct, max_lots, start_date=None, lot_qty=1.0, trace=
                     'Exit Price': round(price, 4),
                     'Profit % (on avg entry)': round((price - m2_avg) / m2_avg * 100, 2),
                     'PnL (pts x qty)': round((price - m2_avg) * m2_qty, 2),
+                    'Units': round(m2_qty, 4), 'Invested': round(m2_cost, 2),
                     'Exit Reason': exit_reason})
                 m2_prev_exit = True
                 m2_seg_start = None
@@ -330,6 +333,7 @@ def m2_gen(df, profit_target_pct, max_lots, start_date=None, lot_qty=1.0, trace=
             'Exit Price': round(price, 4),
             'Profit % (on avg entry)': round((price - m2_avg) / m2_avg * 100, 2),
             'PnL (pts x qty)': round((price - m2_avg) * m2_qty, 2),
+            'Units': round(m2_qty, 4), 'Invested': round(m2_cost, 2),
             'Exit Reason': 'Open at end of data (marked to last close)'})
     return pd.DataFrame(trades)
 
@@ -853,7 +857,7 @@ def save_result(fol, fname, val):
             return
         tmp = path + '.tmp'
         with open(tmp, 'wb') as fh:
-            pickle.dump({'v': 1, 'sig': _result_sig(fol, fname), 'val': val}, fh, protocol=4)
+            pickle.dump({'v': 2, 'sig': _result_sig(fol, fname), 'val': val}, fh, protocol=4)
         os.replace(tmp, path)
         st.session_state.pop('_result_save_err', None)
     except Exception as e:
@@ -884,7 +888,7 @@ def hydrate_results(store, fol, fnames):
         try:
             with open(path, 'rb') as fh:
                 blob = pickle.load(fh)
-            if blob.get('v') == 1 and blob.get('sig') == _result_sig(fol, fn):
+            if blob.get('v') == 2 and blob.get('sig') == _result_sig(fol, fn):
                 store[(fol, fn)] = blob['val']
         except Exception:
             pass                                               # unreadable / old pandas version -> just run again
@@ -895,6 +899,7 @@ def create_strategies(folder, prefix, exchange, symbols, tfs, capital, sizes, cl
     d = os.path.join(user_dir(), safe(folder))
     os.makedirs(d, exist_ok=True)
     made, skipped = [], []
+    all3 = {1, 2, 3} <= set(methods)                  # M3 follows the profit target % ONLY when Method 1, 2 and 3 are all selected together
     for rank, sym in enumerate(symbols):
       for tf in tfs:
         for lots in lots_list:
@@ -902,10 +907,16 @@ def create_strategies(folder, prefix, exchange, symbols, tfs, capital, sizes, cl
             for ex_i, ex0 in enumerate(exits):
               for ent in entries:
                for mth in methods:
-                if mth == 3:                                               # Method 3 has its own fixed exit -> ONE file, not one per exit
-                    if ex_i != 0:
+                if mth == 3:
+                    if all3:                                               # M1 + M2 + M3 together: one M3 file per profit target % (below the cloud once profit >= target)
+                        if ex0 == M3_EXIT or (isinstance(ex0, (int, float)) and not isinstance(ex0, bool)):
+                            ex = ex0                                       # M3_EXIT = no target chosen -> any profit > 0
+                        else:
+                            continue                                       # span / cloud / combined exits do not apply to Method 3
+                    elif ex0 == M3_EXIT:
+                        ex = ex0                                           # M3 alone (or with only one other method): normal condition = below the cloud while in profit
+                    else:
                         continue
-                    ex = M3_EXIT
                 elif ex0 == M3_EXIT:
                     continue
                 else:
@@ -925,7 +936,7 @@ def create_strategies(folder, prefix, exchange, symbols, tfs, capital, sizes, cl
                     is_combo = isinstance(ex, tuple)
                     is_span = (not is_combo) and ex in SPAN_OPTIONS
                     s = {'name': name, 'folder': folder, 'mode': 'backtest', 'exchange': exchange, 'symbol': sym,
-                         'tf': tf, 'profit': None if (is_span or is_combo) else ex, 'span': None if is_combo else SPAN_OPTIONS.get(ex),
+                         'tf': tf, 'profit': None if (is_span or is_combo or ex == M3_EXIT) else ex, 'span': None if is_combo else SPAN_OPTIONS.get(ex),
                          'combo': combo_spec(ex) if is_combo else None,
                          'exit_label': exit_label(ex), 'candle': cdc, 'lots': lots, 'capital': capital,
                          'qty': val if kind == 'qty' else 1.0, 'amount': amt if kind in ('amt', 'eq') else None,
@@ -1292,6 +1303,45 @@ def typed_values(txt):
     return out
 
 
+def read_names_file(f):
+    """Excel / CSV -> list of stock names (first column; a header like Symbol / Stock / Name is skipped; commas inside a cell also split)."""
+    nm = (getattr(f, 'name', '') or '').lower()
+    if nm.endswith('.csv'):                                   # csv module: rows may have a different number of columns
+        import csv
+        raw = f.read()
+        txt = raw.decode('utf-8-sig', errors='replace') if isinstance(raw, bytes) else str(raw)
+        col = [r[0] for r in csv.reader(io.StringIO(txt)) if r]
+    else:
+        col = pd.read_excel(f, header=None, dtype=str).iloc[:, 0].dropna().astype(str).tolist()
+    out = []
+    for v in col:
+        for x in v.split(','):
+            x = x.strip()
+            if x and x.lower() not in ('symbol', 'symbols', 'stock', 'stocks', 'name', 'names', 'commodity', 'scrip') and x not in out:
+                out.append(x)
+    return out
+
+
+@st.cache_data(show_spinner=False, max_entries=20)
+def _names_cached(fname, data):
+    """the uploaded Excel / CSV is read only once (cached by its content) - not again on every click."""
+    bio = io.BytesIO(data)
+    bio.name = fname
+    return read_names_file(bio)
+
+
+def mcx_resolve(name):
+    """MCX: a commodity name (GOLD, SILVERM ...) -> its nearest running future symbol; anything else (an exact future symbol) is kept as typed."""
+    try:
+        for d in mcx_catalog().values():
+            for nm_, lst in d.items():
+                if nm_.upper() == name.strip().upper() and lst:
+                    return lst[0][1]
+    except Exception:
+        pass
+    return name.strip()
+
+
 def page_builder():
     st.markdown('# Backtest Builder')
     with st.container(border=True):
@@ -1329,78 +1379,93 @@ def page_builder():
 
         with st.container(border=True):                       # ---- ENTRY CONDITION
             section_title('Entry condition', 'Ichimoku cloud - method, index, stocks, candle, position size')
-            if exchange == 'MCX':                                 # Segment -> Commodity -> Contracts
+            if exchange == 'MCX':                                 # Index (segment) -> its stocks (commodities) -> type names / Excel
                 try:
                     cat = mcx_catalog()
                 except Exception as e:
                     cat = {}
                     st.error(f'MCX instrument list not available: {e}')
-                cols = st.columns(4)
-                notes, members, sel_idx = [], [], []
-                with cols[0]:
-                    lbl(f'Segment ({len(cat)})')
-                    segs = checkbox_dropdown('Select segment', list(cat), [], 'mcx_seg')
-                coms = [n for s_ in segs for n in cat.get(s_, {})]
-                with cols[1]:
-                    lbl(f'Commodity ({len(coms)})')
-                    if coms:
-                        pick_com = checkbox_dropdown('Select commodity', coms, [], 'mcx_com', fmt=mcx_name)
-                    else:
-                        pick_com = []
-                        st.popover('Choose a segment first', width='stretch', disabled=True)
-                exp_of, contracts, nearest = {}, [], []
-                for s_ in segs:
-                    for n in pick_com:
-                        for i_, (e_, sym_) in enumerate(cat.get(s_, {}).get(n, [])):
-                            exp_of[sym_] = e_
-                            contracts.append(sym_)
-                            if i_ == 0:
-                                nearest.append(sym_)                  # default tick = nearest expiry of each commodity
-                picked = list(nearest)                                    # no contract to choose: the nearest running future of each commodity
-                with cols[2]:
-                    lbl('Contract')
-                    st.caption('Automatic - ' + ('nearest running future of each commodity: ' + ', '.join(nearest) if nearest
-                                                  else 'choose a commodity first'))
-                with cols[3]:
-                    lbl('Or type names (comma separated)')
-                    typed_txt = st.text_input('Or type names', label_visibility='collapsed', placeholder='(optional) exact future symbol',
-                                              help='Optional. MCX: exact future symbol of a contract that is still running in Angel One. '
-                                                   'Typed names are added to the commodities picked on the left.')
-                st.caption('MCX note: Angel One gives candles only for futures that are still running, starting from the day each contract began '
-                           'trading - there is no continuous or expired-contract history, so an older From date simply has no data.')
+                idx_opts = list(cat)
             else:
+                cat = {}
                 idx_opts = instrument_choices(exchange).get('Index', [])
-                cols = st.columns(3)                                  # Index | its stocks | type names
-                with cols[0]:
-                    lbl(f'Index ({len(idx_opts)})')
-                    sel_idx = checkbox_dropdown('Select index', idx_opts, [], f'idx_{exchange}')
-                members, notes = [], []
-                for ix in sel_idx:                                    # chosen index -> ITS stocks (MCX: its commodity futures)
+            cols = st.columns(3)                                  # Index | its stocks | type names + Excel
+            with cols[0]:
+                lbl(f'Index ({len(idx_opts)})')
+                sel_idx = checkbox_dropdown('Select index', idx_opts, [], f'idx_{exchange}')
+            members, notes = [], []
+            for ix in sel_idx:                                    # chosen index -> ITS stocks
+                if exchange == 'MCX':
+                    m_, note_ = list(cat.get(ix, {})), ''
+                else:
                     m_, note_ = index_members(exchange, ix)
-                    members += [x for x in m_ if x not in members]
-                    if note_:
-                        notes.append(note_)
-                with cols[1]:
-                    what = 'Commodities' if exchange == 'MCX' else 'Stocks'
-                    lbl(f'{what} of the chosen index ({len(members)})')
-                    if members:
-                        picked = checkbox_dropdown(f'Select {what.lower()}', members, members, f'stk_{exchange}')
-                    else:
-                        picked = []
-                        st.popover('Choose an index first', width='stretch', disabled=True)
-                with cols[2]:
-                    lbl('Or type names (comma separated)')
-                    typed_txt = st.text_input('Or type names', label_visibility='collapsed',
-                                              placeholder='Nifty 50, RELIANCE, GOLDM05DEC25FUT',
-                                              help='Index: Nifty 50  |  Stock: RELIANCE (or RELIANCE-EQ)  |  MCX: exact future symbol. '
-                                                   'Typed names are added to the ticked ones.')
+                members += [x for x in m_ if x not in members]
+                if note_:
+                    notes.append(note_)
+            with cols[1]:
+                what = (' + '.join(sel_idx) + ' stocks') if (exchange == 'MCX' and sel_idx) else 'Stocks of the chosen index'
+                lbl(f'{what} ({len(members)})')
+                if members:
+                    picked = checkbox_dropdown('Select stocks', members, members, f'stk_{exchange}')
+                else:
+                    picked = []
+                    st.popover('Choose an index first', width='stretch', disabled=True)
+            with cols[2]:
+                lbl('Or type names (comma separated)')
+                typed_txt = st.text_input('Or type names', label_visibility='collapsed',
+                                          placeholder='GOLD, SILVERM' if exchange == 'MCX' else 'Nifty 50, RELIANCE',
+                                          help='Index: Nifty 50  |  Stock: RELIANCE (or RELIANCE-EQ)  |  MCX: commodity name like GOLD, SILVERM '
+                                               '(its nearest running future is used) or an exact future symbol. Typed names are added to the ticked ones.')
+            up_ = st.file_uploader('Or upload stock names from Excel / CSV (first column = names)', type=['xlsx', 'xls', 'csv'], key=f'names_file_{exchange}')
+            if up_ is not None:
+                try:
+                    file_names = _names_cached(up_.name, up_.getvalue())
+                except Exception as e:
+                    file_names = []
+                    st.error(f'Could not read the file: {e}  (for .xlsx the server needs the openpyxl package)')
+                fid_ = getattr(up_, 'file_id', None) or f'{up_.name}_{getattr(up_, "size", 0)}'
+                ms_key, sig_key = f'names_ms_{exchange}', f'names_sig_{exchange}'
+                if st.session_state.get(sig_key) != fid_:         # a new / changed file -> every name from it is added
+                    st.session_state[sig_key] = fid_
+                    st.session_state[ms_key] = list(file_names)
+
+                def _reset_names(k=ms_key, names=tuple(file_names)):
+                    st.session_state[k] = list(names)
+
+                with st.container(border=True):
+                    h1, h2 = st.columns([5, 1], vertical_alignment='center')
+                    h1.markdown(f'**\u2705 Stocks added from {up_.name}** \u00b7 {len(file_names)}')
+                    h2.button('Reset to file', key=f'names_reset_{exchange}', type='tertiary', on_click=_reset_names)
+                    extra_opts = [x_ for x_ in st.session_state.get(ms_key, []) if x_ not in file_names]
+                    edited_names = st.multiselect('Stocks from file', options=list(file_names) + extra_opts, key=ms_key,
+                                                  accept_new_options=True, label_visibility='collapsed',
+                                                  placeholder='Type a stock name and press Enter to add it')
+                    edited_names = [x_.strip() for x_ in edited_names if x_.strip()]
+                    n_file_ = sum(1 for x_ in edited_names if x_ in file_names)
+                    st.caption(f'{n_file_} from the file (\u2715 on a stock removes it, type in the box to add a new one)')
+                missing_ = []
+                for x_ in edited_names:
+                    try:
+                        _instrument_info(exchange, mcx_resolve(x_) if exchange == 'MCX' else x_)
+                    except Exception:
+                        missing_.append(x_)
+                if missing_:
+                    st.warning(f'{len(missing_)} of {len(edited_names)} name(s) NOT found on {exchange}: ' + ', '.join(missing_[:20]) +
+                               (' ...' if len(missing_) > 20 else '') + f'.  Remove them with \u2715 above, or change the Exchange '
+                               f'(NSE stock names will not work on MCX).')
+                typed_txt = ','.join([typed_txt] + edited_names)
+                all_ = list(dict.fromkeys(list(picked) + [t.strip() for t in typed_txt.split(',') if t.strip()]))
+                st.caption(f'\u2705 Total {len(all_)} stocks selected (of {len(members)} in the chosen index list) \u00b7 {len(edited_names)} from the file box')
+            if exchange == 'MCX':
+                st.caption('MCX note: every stock uses its nearest running future. Angel One gives candles only from the day that contract began trading - '
+                           'there is no expired-contract history, so keep the From date inside the running contract.')
             if notes:
                 st.caption(' | '.join(notes))
             lbl('Entry method (one file each)')
             methods = [METHOD_OPTIONS[x] for x in checkbox_dropdown('Select method', list(METHOD_OPTIONS), ['Method 1 - exit at any lot count'], 'method')]
             st.caption('Method 1: profit target exits at ANY lot count.  Method 2: profit target is checked only AFTER all Max lots are filled '
-                       '(span / cloud exits still work any time).  Method 3: exit when the Close is below the cloud AND the position is in profit, '
-                       'at any lot count (no profit target / span exit needed).')
+                       '(span / cloud exits still work any time).  Method 3: exit when the Close is below the cloud AND the profit has reached the Profit target % '
+                       '(at any lot count; one file per target).  With no target ticked, Method 3 exits below the cloud with any profit.')
             c1, c2, c3, c4 = st.columns(4)
             with c1:
                 lbl('Max lots (one file each)')
@@ -1468,10 +1533,7 @@ def page_builder():
 
         with st.container(border=True):                       # ---- EXIT CONDITION
             section_title('Exit condition', 'profit target % on average entry, or Span exit')
-            only3 = set(methods) == {3}
-            if only3:
-                st.info('Method 3 exit: the Close is BELOW the cloud and the position is in profit - at any lot count (Max lots need not be filled). '
-                        'No profit target or span exit is needed.')
+            only3 = False                                          # Method 3 uses the Profit target % too, so the exit selector is always shown
             targets = []
             if not only3:
                 c = st.columns(3)
@@ -1503,20 +1565,26 @@ def page_builder():
                                '(click it again to un-select).')
 
                 if 3 in methods:
-                    st.caption('Method 3 files ignore these exits - they always exit below the cloud while in profit (one extra file).')
+                    st.caption('Method 3 follows the Profit target % ONLY when Method 1, 2 and 3 are all selected together (exit below the cloud once the profit is at least that %). '
+                               'Otherwise Method 3 uses its normal condition: exit below the cloud while in profit (one file, targets ignored).')
 
         start = f'{from_d:%Y-%m-%d} 00:00'                      # backtest window: From date 00:00 ...
         end = f'{to_d:%Y-%m-%d} 23:59'                          # ... To date 23:59 (capped at now)
         symbols, seen = [], set()
         for x in picked + [t.strip() for t in typed_txt.split(',') if t.strip()]:
+            if exchange == 'MCX':
+                x = mcx_resolve(x)                               # GOLD -> its nearest running future symbol
             if x.upper() not in seen:
                 seen.add(x.upper())
                 symbols.append(x)
         n_other = len([m for m in methods if m != 3])
-        n = len(symbols) * len(cd_pairs) * len(lots_list) * len(sizes) * len(entries) * (len(targets) * n_other + (1 if 3 in methods else 0))
-        exits_to_save = targets if targets else ([M3_EXIT] if 3 in methods else [])
+        n_pct = len([t for t in targets if isinstance(t, (int, float)) and not isinstance(t, bool)])
+        all3 = {1, 2, 3} <= set(methods)
+        n3 = (n_pct or 1) if all3 else 1                                  # M3 files: one per % target only when M1, M2, M3 are all selected, else ONE normal file
+        n = len(symbols) * len(cd_pairs) * len(lots_list) * len(sizes) * len(entries) * (len(targets) * n_other + (n3 if 3 in methods else 0))
+        exits_to_save = list(targets) + ([M3_EXIT] if (3 in methods and (not n_pct or not all3)) else [])
         st.caption(f'{len(symbols)} symbol(s) x {len(lots_list)} lots x {len(sizes)} size(s) x '
-                   f'{len(targets)} exits x {len(cd_pairs)} (buy-on mode, timeframe) pair(s) x {len(entries)} entry side(s) x {len(methods)} method(s) (Method 3 = 1 fixed exit) = {n} file(s) will be saved.  Period = {start[:10]} → {end[:10]}')
+                   f'{len(targets)} exits x {len(cd_pairs)} (buy-on mode, timeframe) pair(s) x {len(entries)} entry side(s) x {len(methods)} method(s) (Method 3: one file per % target when M1+M2+M3 are all selected, otherwise 1 normal file) = {n} file(s) will be saved.  Period = {start[:10]} → {end[:10]}')
         b1, b2, _ = st.columns([2, 1.6, 6])
         run_now = b1.button('▶ Save & run backtest', type='primary', help='Saves the files, runs them on the historical candles and keeps the results - '
                                                                       'they are waiting in My Backtests (also after you log in again).')
@@ -1759,6 +1827,8 @@ def page_file(fol, fname):
         st.warning('No candle in this date range could be tested (cloud needs ~78 candles of history before the From date, '
                    'or Angel returned no data for this range).')
         return
+    result_type_section(fol, [(fname, s)], {(fol, fname): ev}, key=f'pf_{fol}_{fname}', one_capital=True)
+    index_compare(fol, [(fname, s)], {(fol, fname): ev}, key=f'pf_{fol}_{fname}', one_capital=True, label=s['symbol'])
     closed = closed_of(trades)
     key = f'{fol}_{fname}'.replace(' ', '_')
     tabs = st.tabs(['1. Equity & chart', '2. Signals', '3. Closed trades', '4. Open at end date', '5. Bar log'])
@@ -1774,17 +1844,20 @@ def page_file(fol, fname):
         st.caption('Close vs Ichimoku cloud (9/26/52, shift 26)')
         st.line_chart(pl)
     with tabs[1]:
-        sg = tr[tr['Signal'] != 'HOLD'][['Date', 'Signal', 'Close', 'Lots', 'AvgPrice', 'Unrealised %']]
+        sg = signals_table(s, tr, trades, float(s.get('capital') or 0))
         if sg.empty:
             st.info('No signal in this range.')
         else:
             show_df(sg.sort_values('Date', ascending=False), width='stretch', hide_index=True)
+            st.caption('Target hit? = the profit on the average price reached the Target % (Method 2: only once all lots are filled). Next to it, the compounding: '
+                       'Capital used = capital when this cycle of lots started (start capital + profits of the cycles already exited), Size x = how much bigger the lots are, '
+                       'Invested (compound) = money invested in this cycle after that signal.')
             csv_button('Download signals CSV', sg, f'signals_{key}')
     with tabs[2]:
         if closed.empty:
             st.write('No closed trades.')
         else:
-            ct = closed.sort_values('Exit Date', ascending=False)
+            ct = closed_with_compound(closed, trades, float(s.get('capital') or 0)).sort_values('Exit Date', ascending=False)
             show_df(ct, width='stretch', hide_index=True)
             csv_button('Download closed trades CSV', ct, f'closed_{key}')
     with tabs[3]:
@@ -1935,7 +2008,7 @@ def group_entry_view(fol, members, stats, evs, lim):
                 tm, sig = r['Date'], r['Signal']
                 if bool(r.get('Blocked', False)) and flat and not wait_:
                     wait_ = True
-                    events.append((tm, 1, s['symbol'], 'WAIT', 0))
+                    events.append((tm, 1, s['symbol'], 'WAIT', 0, None))
                 if sig == 'HOLD':
                     continue
                 if sig == 'BUY' and flat:
@@ -1943,11 +2016,12 @@ def group_entry_view(fol, members, stats, evs, lim):
                     flat = False
                     info['entries'] += 1
                     info['first'] = info['first'] or tm
-                    events.append((tm, 0, s['symbol'], 'ENTRY - slot taken' + (' (fresh cross - priority)' if tm in fresh_at else ''), int(r['Lots'])))
+                    events.append((tm, 0, s['symbol'], 'ENTRY - slot taken' + (' (fresh cross - priority)' if tm in fresh_at else ''), int(r['Lots']),
+                                   {'inv': (float(r['Qty']) * float(r['AvgPrice'])) if not pd.isna(r['AvgPrice']) else None}))
                 elif sig in ('EXIT', 'BUY+EXIT') and not flat:
                     flat = True
                     info['last_exit'] = tm
-                    events.append((tm, -1, s['symbol'], 'EXIT - slot freed', 0))
+                    events.append((tm, -1, s['symbol'], 'EXIT - slot freed', 0, None))
             if ev['last'] is not None and not ev['flat']:
                 info['lots'] = int(ev['last']['Lots'])
         per[f] = info
@@ -1968,8 +2042,18 @@ def group_entry_view(fol, members, stats, evs, lim):
         else:
             st.caption('No stock has taken an entry yet.')
         if events:                                                  # replay in time order -> who holds a slot after every event
+            s0_ = members[0][1]                                     # all files of a group share the same settings + ONE capital
+            gcap = max(float(s_.get('capital') or 0) for _, s_ in members)
+            tgt = target_pct(s0_)
+            at_ = all_trades(fol, [(f_, s_) for f_, s_ in members if (fol, f_) in evs], evs)
+            ent_map, ex_map = {}, {}
+            if gcap and not at_.empty:
+                for t_ in _compound_trades(at_, gcap).to_dict('records'):
+                    ent_map[(t_['Symbol'], pd.Timestamp(t_['E']))] = t_
+                    if not t_['open']:
+                        ex_map[(t_['Symbol'], pd.Timestamp(t_['X']))] = t_
             inn, freed, log, waitq = [], [], [], []
-            for tm, order, sym, what, lots in sorted(events, key=lambda e: (e[0], e[1])):
+            for tm, order, sym, what, lots, extra in sorted(events, key=lambda e: (e[0], e[1])):
                 if order == 1:                                      # entry signal, but all slots were full
                     waitq.append(sym)
                     continue
@@ -1987,9 +2071,33 @@ def group_entry_view(fol, members, stats, evs, lim):
                         inn.remove(sym)
                     freed.append(sym)
                     note = f'{sym} goes to the exited list - its slot is free'
-                log.append({'Bar time': str(tm)[:16], 'Stock': sym, 'What': what, 'Lots after': lots,
-                            'Slots used': f'{len(inn)} / {lim}', 'Holding now': ', '.join(inn) or '-', 'Note': note})
-            st.caption('Entry / exit order (latest first) - who holds the slots after every entry / exit')
+                row_ = {'Bar time': str(tm)[:16], 'Stock': sym, 'What': what, 'Lots after': lots,
+                        'Slots used': f'{len(inn)} / {lim}', 'Holding now': ', '.join(inn) or '-', 'Note': note,
+                        'Target hit?': '-', 'Profit %': '-',
+                        'Capital used': None, 'Invested (compound)': None, 'P&L (compound)': None}
+                if order == 0:                                      # entry: capital the new cycle is sized with + money put in by the first lot
+                    t_ = ent_map.get((sym, pd.Timestamp(tm)))
+                    f_ = float(t_['factor']) if t_ is not None else 1.0
+                    row_['Target hit?'] = 'Not yet' if tgt else '-'
+                    row_['Capital used'] = round(float(t_['cap_start']), 2) if t_ is not None else gcap
+                    inv_ = (extra or {}).get('inv')
+                    row_['Invested (compound)'] = round(inv_ * f_, 2) if inv_ is not None else None
+                else:                                               # exit: was the target % reached, and what the compounded cycle made
+                    t_ = ex_map.get((sym, pd.Timestamp(tm)))
+                    if t_ is not None:
+                        pr_ = float(t_.get('Profit % (on avg entry)', float('nan')))
+                        lots_ = int(t_.get('Lots Filled', 0) or 0)
+                        row_['Profit %'] = '-' if pd.isna(pr_) else f'{pr_:.2f}%'
+                        if tgt:
+                            ok_ = (not pd.isna(pr_)) and pr_ >= tgt and (int(s0_.get('method', 1)) != 2 or lots_ >= int(s0_['lots']))
+                            row_['Target hit?'] = 'Yes' if ok_ else 'No'
+                        row_['Capital used'] = round(float(t_['cap_start']), 2)
+                        inv_c = t_.get('inv_comp')
+                        row_['Invested (compound)'] = None if inv_c is None else round(float(inv_c), 2)
+                        row_['P&L (compound)'] = round(float(t_['comp']), 2)
+                log.append(row_)
+            st.caption('Entry / exit order (latest first) - who holds the slots after every entry / exit.  Target hit? = the profit reached the Target % when it exited.  '
+                       'Capital used / Invested (compound) = the capital that cycle was sized with and the money invested in it (profits of exited cycles are added to the capital).')
             show_df(pd.DataFrame(log[::-1]), width='stretch', hide_index=True)
         flat_rows = []                                              # every stock that is NOT holding: why is it not entering?
         for f, s in waiting + exited:
@@ -2100,6 +2208,8 @@ def page_view():
                         csv_button('Download all trades CSV', at, f'alltrades_{safe(fol)}')
                 st.caption('Summary of every file (sorted by Total P&L)')
                 show_df(summ.sort_values('Total P&L', ascending=False, na_position='last'), width='stretch', hide_index=True)
+                result_type_section(fol, files, evs, key=f'fol_{fol}')
+                index_compare(fol, files, evs, in_expander=True)
             else:
                 st.caption('Press **Run backtest** - historical candles of each file\'s From → To range are downloaded from Angel One and tested. '
                            'Nothing is traded; it is a simulation on past data.')
@@ -2121,6 +2231,8 @@ def page_view():
                                     f"entry {entry_text(s0)} · exit {exit_text(s0)} · {range_text(s0)}")
                         if any((fol, ff) in evs for ff, _ in members):
                             group_entry_view(fol, members, stats, evs, lim)
+                            if st.toggle('📊 Compare this group with index', key=f'grpcmp_{fol}_{gid}'):
+                                index_compare(fol, members, evs, key=f'g_{fol}_{gid}', one_capital=True, label=f'the {len(members)} stocks of this group', in_expander=True)
                             if st.toggle(f'Show the {len(members)} files of this group', key=f'grpopen_{fol}_{gid}'):
                                 for ff, ss in members:
                                     _render_row(fol, ff, ss, stats, evs)
@@ -2128,6 +2240,267 @@ def page_view():
                             st.caption('Not run yet - press Run backtest for the folder.')
                 else:
                     _render_row(fol, f, s, stats, evs)
+
+
+def _daily_close(df):
+    d = df[['Date', 'Close']].copy()
+    d['D'] = pd.to_datetime(d['Date']).dt.normalize()
+    return d.groupby('D')['Close'].last()
+
+
+def _series_stats(name, ser):
+    ser = ser.dropna()
+    if len(ser) < 2:
+        return {'Compared with': name, 'Return %': None, 'Max drawdown %': None}
+    return {'Compared with': name, 'Return %': round((ser.iloc[-1] / ser.iloc[0] - 1) * 100, 2),
+            'Max drawdown %': round(float((ser / ser.cummax() - 1).min() * 100), 2)}
+
+
+def _equity_curve(pnl_by_day, open_pnl, cap, end):
+    """cumulative P&L by exit day -> value line that starts at 100 (the last day also carries the P&L still open)."""
+    cum = pnl_by_day.groupby(level=0).sum().sort_index().cumsum()
+    ser = 100 * (1 + cum / cap)
+    ser.loc[end] = 100 * (1 + ((float(cum.iloc[-1]) if len(cum) else 0.0) + open_pnl) / cap)
+    return ser
+
+
+def _compound_trades(at, cap):
+    """COMPOUNDING (cloud): when a cycle (all its lots) EXITS, its profit / loss is added to the capital, and the NEXT cycle's lots are
+    sized with that bigger (or smaller) capital:  size x = (starting capital + realized P&L of the cycles already closed) / starting capital.
+    Every lot of a cycle is scaled by the same x (fractional units, e.g. 1 -> 1.05 -> 1.10), so the cycle's P&L = normal P&L x size x.
+    Trades are taken in entry order (a group of stocks shares ONE capital)."""
+    keep = ['Symbol', 'Trade ID', 'Entry Date (1st lot)', 'Exit Date', 'PnL (pts x qty)', 'Exit Reason', 'Invested', 'Units', 'Lots Filled', 'Profit % (on avg entry)']
+    d = at[[c for c in keep if c in at.columns]].copy()
+    d['E'] = pd.to_datetime(d['Entry Date (1st lot)'])
+    d['X'] = pd.to_datetime(d['Exit Date'])
+    d['open'] = d['Exit Reason'].str.startswith('Open at end')
+    d = d.sort_values(['E', 'X']).reset_index(drop=True)
+    e = d['E'].to_numpy()
+    x = d['X'].where(~d['open']).to_numpy()                       # a trade still open at the end never frees money inside the period
+    pnl = d['PnL (pts x qty)'].to_numpy(dtype=float)
+    comp, fac = np.zeros(len(d)), np.ones(len(d))
+    for i in range(len(d)):
+        done = x[:i] <= e[i]                                      # cycles already closed before this one starts
+        fac[i] = max(cap + comp[:i][done].sum(), 0.0) / cap
+        comp[i] = pnl[i] * fac[i]
+    d['comp'] = comp
+    d['factor'] = fac
+    d['cap_start'] = fac * cap
+    if 'Invested' in d.columns:
+        d['inv_comp'] = d['Invested'].astype(float) * fac
+    return d
+
+
+def _fmt_num(x, nd=0):
+    return '-' if x is None or (isinstance(x, float) and (np.isnan(x))) else f'{x:,.{nd}f}'
+
+
+def result_rows(at, cap):
+    """Normal / Compound rows of the result table (same trades; compound re-sizes every cycle with the capital it has at its start)."""
+    if at is None or at.empty or not cap:
+        return []
+    ct = _compound_trades(at, cap)
+    out = []
+    for name, col, comp in (('Normal', 'PnL (pts x qty)', False), ('Compound', 'comp', True)):
+        cl, op = ct[~ct['open']].sort_values('X'), ct[ct['open']]
+        pnl = cl[col].to_numpy(dtype=float)
+        net = float(pnl.sum()) + float(op[col].sum())
+        gp, gl = float(pnl[pnl > 0].sum()), float(-pnl[pnl < 0].sum())
+        eq = cap + np.concatenate([[0.0], pnl.cumsum()])
+        peak = np.maximum.accumulate(eq)
+        if comp:                                                   # % from the highest equity reached
+            dd = float(((peak - eq) / np.where(peak > 0, peak, 1.0)).max() * 100)
+        else:                                                      # % of the starting capital
+            dd = float((peak - eq).max() / cap * 100)
+        if 'Invested' in ct.columns and len(ct):
+            avgpos = float((ct['inv_comp'] if comp else ct['Invested'].astype(float)).mean())
+        else:
+            avgpos = None
+        out.append({'Result': name, 'Net P&L': _fmt_num(net), 'Return': f'{net / cap * 100:+.2f}%', 'End capital': _fmt_num(cap + net),
+                    'Trades': len(cl), 'Win rate': 'n/a' if not len(pnl) else f'{(pnl > 0).mean() * 100:.1f}%',
+                    'Profit factor': 'n/a' if not len(pnl) else ('inf' if gl == 0 and gp > 0 else (f'{gp / gl:.2f}' if gl > 0 else 'n/a')),
+                    'Max drawdown': f'{-dd:.2f}%', 'Avg position': _fmt_num(avgpos)})
+    return out
+
+
+def result_type_section(fol, files, evs, key, one_capital=False):
+    """'Result type' radio (Normal / Compound) + the Normal-vs-Compound table.  Returns the chosen type (also kept for the index chart)."""
+    run_files = [(f, s_) for f, s_ in files if (fol, f) in evs]
+    at = all_trades(fol, run_files, evs) if run_files else pd.DataFrame()
+    caps = [float(s_.get('capital') or 0) for _, s_ in run_files]
+    cap = (max(caps) if caps else 0.0) if one_capital else sum(caps)
+    kind = 'Normal'                                           # no radio: the table shows Normal and Compound together; the index chart uses Normal
+    st.session_state['_rt_current'] = kind
+    rows = result_rows(at, cap)
+    if rows:
+        show_df(pd.DataFrame(rows), width='stretch', hide_index=True)
+        st.caption('Max drawdown: Normal = % of the starting capital, Compound = % from the highest equity reached (compound positions grow, so a fixed rupee amount '
+                   'would not be comparable). The charts and tables below show the **Normal** result.')
+        st.caption('Position = Qty: Normal uses the whole qty / amount you entered; Compound scales it with the capital (qty x current capital / starting capital) '
+                   'and uses a fractional qty, e.g. 1 → 1.05 → 1.10.')
+        st.caption('NORMAL: every position is sized from the starting capital (profits are not re-invested).  COMPOUND: when all the lots of a cycle exit, the profit '
+                   'is added to the capital and the next cycle starts with bigger lots.')
+    return kind
+
+
+def target_pct(s):
+    """the Target % of a file as a number (0 = none: span / cloud exit, or an old Method 3 file that stored text)."""
+    combo = s.get('combo') or {}
+    if combo.get('pcts'):
+        return float(min(combo['pcts']))
+    p = s.get('profit')
+    return float(p) if isinstance(p, (int, float)) and not isinstance(p, bool) else 0.0
+
+
+def signals_table(s, tr, trades, cap):
+    """Signals list + 'Target hit?' + the compounding columns (capital used and money invested at that signal)."""
+    sg = tr[tr['Signal'] != 'HOLD'][['Date', 'Signal', 'Close', 'Lots', 'AvgPrice', 'Qty', 'Unrealised %']].copy().reset_index(drop=True)
+    if sg.empty:
+        return sg
+    tgt = target_pct(s)
+    method, max_lots = int(s.get('method', 1)), int(s['lots'])
+    ct = _compound_trades(trades, cap) if (cap and trades is not None and len(trades)) else pd.DataFrame()
+    last_date = tr['Date'].iloc[-1]
+    cols = {k: [] for k in ('Profit %', 'Target hit?', 'Invested (normal)', 'Size x', 'Capital used', 'Invested (compound)', 'P&L (compound)')}
+    for r in sg.itertuples(index=False):
+        is_exit = r.Signal in ('EXIT', 'BUY+EXIT')
+        t = None
+        if len(ct):
+            m = ct[(ct['E'] <= r.Date) & (ct['X'].fillna(last_date) >= r.Date)]
+            if is_exit:
+                m = m[m['X'] == r.Date] if (m['X'] == r.Date).any() else m
+            t = m.iloc[0] if len(m) else None
+        if is_exit and t is not None:
+            profit, lots = float(t.get('Profit % (on avg entry)', np.nan)), int(t.get('Lots Filled', r.Lots))
+            inv = float(t['Invested']) if 'Invested' in t.index else np.nan
+        else:
+            profit, lots = r[6], int(r.Lots)
+            inv = float(r.Qty) * float(r.AvgPrice) if not pd.isna(r.AvgPrice) else np.nan
+        if not tgt:
+            hit = '-'
+        else:
+            ok = (not pd.isna(profit)) and profit >= tgt and (method != 2 or lots >= max_lots)
+            hit = 'Yes' if ok else 'No'
+        f = float(t['factor']) if t is not None else 1.0
+        cols['Profit %'].append(profit)
+        cols['Target hit?'].append(hit)
+        cols['Invested (normal)'].append(round(inv, 2) if not pd.isna(inv) else None)
+        cols['Size x'].append(round(f, 4))
+        cols['Capital used'].append(round(float(t['cap_start']), 2) if t is not None else cap)
+        cols['Invested (compound)'].append(round(inv * f, 2) if not pd.isna(inv) else None)
+        cols['P&L (compound)'].append(round(float(t['comp']), 2) if (is_exit and t is not None) else None)
+    sg['Unrealised %'] = cols.pop('Profit %')
+    sg = sg.drop(columns=['Qty'])
+    for k, v in cols.items():
+        sg[k] = v
+    sg = sg.rename(columns={'Unrealised %': 'Profit %'})
+    sg['Profit %'] = sg['Profit %'].map(lambda v: '-' if pd.isna(v) else f'{v:.2f}%')           # shown as a percentage
+    return sg
+
+
+def closed_with_compound(closed, trades, cap):
+    """closed-trades table + compounding columns: capital at the start of the cycle, size x, compound P&L, capital after the cycle."""
+    if closed.empty or not cap:
+        return closed
+    ct = _compound_trades(trades, cap)
+    ct = ct[~ct['open']].sort_values('X')
+    ct['Capital after'] = cap + ct['comp'].cumsum()
+    add = ct[['Trade ID', 'cap_start', 'factor', 'comp', 'Capital after']].rename(
+        columns={'cap_start': 'Capital at start', 'factor': 'Size x', 'comp': 'P&L (compound)'})
+    out = closed.merge(add, on='Trade ID', how='left')
+    for c in ('Capital at start', 'P&L (compound)', 'Capital after'):
+        out[c] = out[c].round(2)
+    out['Size x'] = out['Size x'].round(4)
+    return out
+
+
+def index_compare(fol, files, evs, key=None, one_capital=False, label='the stocks you used', in_expander=False):
+    """Result section: the strategy (Normal or Compound - the 'Result type' chosen above) and the SAME stocks (buy & hold) against indices."""
+    run_files = [(f, s_) for f, s_ in files if (fol, f) in evs]
+    if not run_files:
+        return
+    key = key or fol
+    exch = run_files[0][1]['exchange']
+    ix_exch = exch if instrument_choices(exch).get('Index') else 'NSE'            # NFO / BSE-less exchanges -> NSE indices
+    opts = instrument_choices(ix_exch).get('Index', [])
+    box = st.container(border=True) if in_expander else st.expander('📊 Compare with an index (Angel One)', expanded=False)   # an expander cannot sit inside an expander
+    with box:
+        if in_expander:
+            section_title('Compare with an index', 'Angel One')
+        pick = st.multiselect('Index to compare with', opts, key=f'cmpidx_{key}',
+                              help=f'{label} and the strategy vs one or more indices (all start at 100).')
+        if not pick:
+            st.caption('Select an index (Nifty 50, Nifty Bank, SENSEX ...) to compare its result with this backtest.')
+            return
+        kind = st.session_state.get('_rt_current', 'Normal')
+        start = min(pd.Timestamp(s_['start']).normalize() for _, s_ in run_files)
+        end = max(pd.Timestamp(s_['end']).normalize() for _, s_ in run_files)
+        creds = st.session_state['creds']
+        series, notes = {}, []
+        with st.spinner('Loading index candles ...'):
+            for ix in pick:                                                           # every chosen index
+                try:
+                    raw, _, err = load_candles(creds, ix_exch, ix, '1D', start.strftime('%Y-%m-%d'), end.strftime('%Y-%m-%d'), wait=True, timeout=300)
+                    d_ = _daily_close(raw)
+                    d_ = d_[d_.index >= start]
+                    if len(d_) < 2:
+                        raise ValueError('no candles in this range')
+                    series[ix] = d_ / d_.iloc[0] * 100
+                except Exception as e:
+                    notes.append(f'{ix}: {e}')
+        stk = {}                                                                      # the stocks used: equal-weight buy & hold from the same candles
+        for f, s_ in run_files:
+            if s_['symbol'] in stk:
+                continue
+            try:
+                raw, _, _ = get_candles(s_)
+                d_ = _daily_close(raw)
+                d_ = d_[(d_.index >= pd.Timestamp(s_['start']).normalize())]
+                if len(d_) >= 2:
+                    stk[s_['symbol']] = d_ / d_.iloc[0] * 100
+            except Exception:
+                continue
+        if stk:
+            series_stk = pd.DataFrame(stk).sort_index().ffill().mean(axis=1)
+            series_stk.name = f'Your {len(stk)} stock(s) - buy & hold (equal weight)'
+        else:
+            series_stk = None
+        caps = [float(s_.get('capital') or 0) for _, s_ in run_files]
+        cap = max(caps) if one_capital else sum(caps)                                 # group / single file: ONE capital; folder: sum of files
+        at = all_trades(fol, run_files, evs)
+        strat = None
+        if cap and not at.empty:
+            isopen = at['Exit Reason'].str.startswith('Open at end')
+            if kind == 'Compound':
+                ct = _compound_trades(at, cap)
+                c_closed = ct[~ct['open']]
+                strat = _equity_curve(c_closed.set_index(c_closed['X'].dt.normalize())['comp'], float(ct[ct['open']]['comp'].sum()), cap, end)
+            else:
+                cl = at[~isopen].copy()
+                cl['D'] = pd.to_datetime(cl['Exit Date']).dt.normalize()
+                strat = _equity_curve(cl.set_index('D')['PnL (pts x qty)'], float(at[isopen]['PnL (pts x qty)'].sum()), cap, end)
+            strat.name = f'Strategy - {kind.lower()}'
+        parts = ([strat] if strat is not None else []) + ([series_stk] if series_stk is not None else []) + [v.rename(k) for k, v in series.items()]
+        if not parts:
+            st.warning('Nothing to compare. ' + ' | '.join(notes))
+            return
+        allidx = sorted(set().union(*[set(x.index) for x in parts]))
+        chart = pd.DataFrame({x.name: x.reindex(allidx).ffill() for x in parts}, index=allidx)
+        if strat is not None:
+            chart[strat.name] = chart[strat.name].fillna(100.0)
+        st.line_chart(chart)
+        tab = pd.DataFrame([_series_stats(c, chart[c]) for c in chart.columns])
+        if strat is not None and tab['Return %'].notna().any():
+            sret = tab.loc[tab['Compared with'] == strat.name, 'Return %'].iloc[0]
+            tab['Strategy minus this (pts)'] = [None if (pd.isna(r) or pd.isna(sret) or c == strat.name) else round(sret - r, 2)
+                                                for c, r in zip(tab['Compared with'], tab['Return %'])]
+        show_df(tab, width='stretch', hide_index=True)
+        cap_note = ('the capital of this group / file.' if one_capital else
+                    'the total capital of the files in this folder (so it is small when many files share capital).')
+        st.caption(f'The strategy line is the **{kind}** result (Normal = fixed size from the starting capital). Index and buy & hold: % change of the close from the first day '
+                   'to the last day of the period. Strategy: Total P&L divided by ' + cap_note + ' Max drawdown of the strategy line uses realized P&L only.')
+        for n_ in notes:
+            st.warning(n_)
 
 
 def _render_row(fol, f, s, stats, evs):
@@ -2156,6 +2529,8 @@ def _render_row(fol, f, s, stats, evs):
             delete_strategy(fol, f)
             drop_result(st.session_state.setdefault('bt', {}), fol, f)
             st.rerun()
+    if (fol, f) in evs and st.toggle('📊 Compare with index', key=f'cmp_{fol}_{f}'):
+        index_compare(fol, [(f, s)], evs, key=f'f_{fol}_{f}', one_capital=True, label=s['symbol'], in_expander=True)
     st.divider()
 
 
@@ -2341,6 +2716,7 @@ def main():
     page = st.session_state.setdefault('page', 'strategies')      # ---- navigation
     with st.sidebar:
         st.markdown('### Cloud Backtest')
+        st.toggle('Show timing', value=False, key='show_timing', help='Shows under the page how many seconds Python needed for the last click.')
         st.toggle('Light tables', value=True, key='light_tables',
                   help='ON = plain tables (works even when the browser shows "TypeError: Failed to fetch dynamically imported module"). '
                        'OFF = interactive tables (sortable, scrollable).')
@@ -2352,10 +2728,15 @@ def main():
             st.session_state['page'] = 'builder'
             st.rerun()
 
+    _t_page = time.time()
     if page == 'builder':
         page_builder()
     else:
         page_view()
+    _page_secs = time.time() - _t_page
+    if st.session_state.get('show_timing'):
+        st.caption(f'⏱ Python time for this click: {_page_secs:.2f}s for the page. If the page still feels slower than this, the rest is the browser '
+                   f'drawing the many check boxes / table rows.')
 
     st.write('')
     with st.expander('⚙️ Account'):
